@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+# development tests and private notes stay local
+tests/
+CLAUDE.local.md
+# working files (projects, saved chats) live in ~/Documents/step_work, outside this folder
+*.step
+*.stp
