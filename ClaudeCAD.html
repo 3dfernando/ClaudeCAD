@@ -478,7 +478,8 @@ function addRow(o, depth) {
   }
   const c = document.createElement("input"); c.type = "checkbox"; c.checked = o.visible;
   c.onclick = (ev) => ev.stopPropagation();
-  c.onchange = () => { o.visible = c.checked; if (kids.length) buildList(); updateInfo(); };
+  // checking an assembly again shows everything inside it too (parts hidden one by one inside it come back)
+  c.onchange = () => { o.visible = c.checked; if (c.checked) showInside(o); if (kids.length || c.checked) buildList(); updateInfo(); };
   const sw = document.createElement("span"); sw.className = "sw"; sw.style.background = nodeColor(o);
   const n = document.createElement("span"); n.className = "n"; n.textContent = o.name; n.title = o.name;
   row.append(tw, c, sw, n, stlButton(() => exportSTL(o, o.name), "Export as STL"));
@@ -492,7 +493,7 @@ function buildList() {
   state.files.forEach((f, fi) => {
     const h = document.createElement("div"); h.className = "file";
     const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = f.group.visible;
-    cb.onchange = () => { f.group.visible = cb.checked; buildList(); updateInfo(); };
+    cb.onchange = () => { f.group.visible = cb.checked; if (cb.checked) showInside(f.group); buildList(); updateInfo(); };
     const x = document.createElement("button"); x.className = "x"; x.textContent = "✕"; x.title = "Remove file";
     x.onclick = () => { disposeGroup(f.group); state.files.splice(fi, 1); buildList(); updateGrid(); updateInfo(); modelChanged(); };
     const fx = stlButton(() => exportSTL(f.group, f.name.replace(/\.(step|stp)$/i, "")), "Export the whole file as one STL");
@@ -558,6 +559,7 @@ function treeMenu(ev, obj, file) {
   const tgt = file ? file.group : obj;
   item(`Isolate ${what}`, () => isolate(tgt));
   if (state.isolated) item("Show all again", showAllAgain);
+  if (anyHidden()) item("Unhide all", unhideAll);
   item(isSeeThrough(tgt) ? `Make ${what} opaque` : `Make ${what} transparent`, () => setSeeThrough(tgt, !isSeeThrough(tgt)));
   item(`Export ${what} as STEP…`, () => exportSTEP(obj, file));
   item(`Export ${what} as STL…`, () => exportSTL(obj, base));
@@ -593,6 +595,19 @@ function isolate(obj) {
   obj.traverse((o) => { if (isItem(o)) o.visible = true; });
   buildList(); updateGrid(); updateInfo();
   flash(`Isolated ${obj.name}. Right-click → "Show all again" brings the rest back.`, 6000);
+}
+// unhiding: checking a file/assembly in the tree shows all of its contents; "Unhide all" (right-click in the empty
+// part of the view, or on a part / tree row) shows every file and item and ends an isolate.
+function showInside(obj) { obj.traverse((o) => { if (isItem(o)) o.visible = true; }); }
+function anyHidden() {
+  let h = false;
+  state.files.forEach((f) => f.group.traverse((o) => { if ((o === f.group || isItem(o)) && !o.visible) h = true; }));
+  return h;
+}
+function unhideAll() {
+  state.isolated = null;
+  state.files.forEach((f) => { f.group.visible = true; showInside(f.group); });
+  buildList(); updateGrid(); updateInfo();
 }
 function showAllAgain() {
   const m = state.isolated; if (!m) return; state.isolated = null;
@@ -888,15 +903,28 @@ function hideCtx() { ctxEl.style.display = "none"; }
 renderer.domElement.addEventListener("contextmenu", (e) => {
   e.preventDefault();
   if (downXY && Math.hypot(e.clientX - downXY[0], e.clientY - downXY[1]) > 4) return;
-  const hit = hitAt(e); if (!hit) { hideCtx(); return; }
-  const dir = ray.ray.direction.clone();
+  const hit = hitAt(e);
   ctxEl.innerHTML = "";
   const item = (label, fn) => { const b = document.createElement("div"); b.className = "it"; b.textContent = label;
                                 b.onclick = () => { hideCtx(); fn(); }; ctxEl.append(b); };
+  const placeMenu = () => {
+    const vr = view.getBoundingClientRect();
+    ctxEl.style.display = "block";
+    ctxEl.style.left = Math.min(e.clientX - vr.left, vr.width - ctxEl.offsetWidth - 4) + "px";
+    ctxEl.style.top = Math.min(e.clientY - vr.top, vr.height - ctxEl.offsetHeight - 4) + "px";
+  };
+  if (!hit) {   // empty space: only the "bring things back" items, and no menu at all when nothing is hidden
+    if (state.isolated) item("Show all again", showAllAgain);
+    if (anyHidden()) item("Unhide all", unhideAll);
+    if (ctxEl.childElementCount) placeMenu(); else hideCtx();
+    return;
+  }
+  const dir = ray.ray.direction.clone();
   item("Slice parallel to this face", () => { document.getElementById("slice").open = true; pickFace(hit, dir); });
   item("Select part", () => select(partOf(hit.object)));
   item("Isolate part", () => isolate(partOf(hit.object)));
   if (state.isolated) item("Show all again", showAllAgain);
+  if (anyHidden()) item("Unhide all", unhideAll);
   item("Make part transparent", () => setSeeThrough(partOf(hit.object), true));   // a hit part is always opaque (picking skips see-through ones)
   { const f = fileOf(hit.object); if (f && isSeeThrough(f.group)) item("Make the whole model opaque", () => setSeeThrough(f.group, false)); }
   item("Hide part", () => {
@@ -907,10 +935,7 @@ renderer.domElement.addEventListener("contextmenu", (e) => {
   });
   item("Export part as STL", () => { const p = partOf(hit.object); exportSTL(p, p.name); });
   item("Export part as STEP", () => exportSTEP(partOf(hit.object)));
-  const vr = view.getBoundingClientRect();
-  ctxEl.style.display = "block";
-  ctxEl.style.left = Math.min(e.clientX - vr.left, vr.width - ctxEl.offsetWidth - 4) + "px";
-  ctxEl.style.top = Math.min(e.clientY - vr.top, vr.height - ctxEl.offsetHeight - 4) + "px";
+  placeMenu();
 });
 window.addEventListener("keydown", (e) => { if (e.key === "Escape") hideCtx(); });
 renderer.domElement.addEventListener("wheel", hideCtx, { passive: true });
@@ -2094,7 +2119,49 @@ function renderReply(el, text) {
 function addMsg(cls, text) {
   const d = document.createElement("div"); d.className = "msg " + cls;
   if (text) d.textContent = text;
-  chatLog.append(d); scrollChat(); return d;
+  chatLog.append(d); scrollChat(); saveView(); return d;
+}
+// ---- the server keeps a copy of the panel, so a closed/reloaded tab gets the conversation back (Claude's session
+// keeps running in server.py; only the panel was lost). Sent ≤ once a second after any change; the bubble of a reply
+// still being written is left out (the server keeps that text itself, chat.turn).
+let viewTimer = 0;
+function saveView() {
+  if (!isLocal || chat.restoring) return;
+  clearTimeout(viewTimer);
+  viewTimer = setTimeout(async () => {
+    if (!chat.ready) return;
+    try {
+      const { images, messages, models } = await chatMarkdown();
+      await pageReq("chat_view_save", { messages, images, models, model: $("chatTier").value });
+    } catch (e) { console.warn("could not keep the chat on the server:", e); }
+  }, 1000);
+}
+async function restoreView() {   // once per page load, when the panel is still empty
+  if ([...chatLog.children].some((el) => el.classList.contains("msg") && !el.classList.contains("intro"))) return;
+  let r;
+  try { r = await pageReq("chat_view"); } catch { return; }   // older server.py: nothing to get back
+  if (!r || (!r.messages?.length && !r.turn)) return;
+  chat.restoring = true;
+  try {
+    for (const m of r.messages) for (const p of m.props || []) if (p.st === "pending") { p.st = "withdrawn"; p.status = "Not decided before the page was closed"; }
+    restoreChat(r, null);
+    const t = r.turn;
+    if (t) {
+      const bubble = addMsg("bot"), body = document.createElement("div"), st = document.createElement("div");
+      st.className = "st"; bubble.append(body, st); bubble.tools = [...(t.tools || [])]; bubble.raw = t.text || "";
+      if (r.busy) {   // Claude is still answering: the rest of the reply streams into this bubble
+        chat.cur = { bubble, body, st, text: t.text || "", block: null };
+        if (t.text) renderReply(body, t.text); else body.textContent = "Thinking…";
+        st.textContent = t.status ? toolLabel(t.status.name, t.status.input) : "Claude is working…";
+        setBusy(true); note("Claude is working…");
+      } else {
+        if (t.text?.trim()) renderReply(body, t.text); else body.textContent = t.stopped ? "(stopped)" : t.error ? "(no answer)" : "Done.";
+        if (t.error) addMsg("sys", t.error);
+      }
+    }
+    scrollChat();
+  } finally { chat.restoring = false; }
+  saveView();
 }
 const scrollChat = () => { chatLog.scrollTop = chatLog.scrollHeight; };
 const note = (t) => { $("chatNote").textContent = t; };
@@ -2126,7 +2193,7 @@ async function chatMarkdown() {   // the conversation as the page shows it, as M
   if (open.length) L.push("Open models when saved:", ...open, "");
   const own = (el) => [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").trim();
   for (const m of chatLog.children) {
-    if (!m.classList.contains("msg") || m.classList.contains("intro")) continue;
+    if (!m.classList.contains("msg") || m.classList.contains("intro") || m === chat.cur?.bubble) continue;
     if (m.classList.contains("user")) {
       const msg = { role: "user", text: own(m), image: null, picks: null, atts: [] };
       L.push("## You", "");
@@ -2208,6 +2275,18 @@ function parseChatMd(md) {   // zips saved before chat.json existed: rebuild the
   out.forEach((m) => { if (m.text) m.text = m.text.trim(); });
   return out;
 }
+async function autoLoadModels(list, fileName) {
+  const d = addMsg("sys", `Loading ${list.map((m) => `${m.project} v${m.latest}`).join(", ")}…`), done = [];
+  for (const [i, m] of list.entries()) {
+    try {
+      await HANDLERS.load({ url: m.latest_url, name: `${m.project}.step`, project: m.project, version: m.latest, keepView: i > 0 });
+      done.push(`${m.project} v${m.latest}` + (m.from_scripts ? " (the last project this conversation built)"
+        : m.version && m.version !== m.latest ? ` (the latest; v${m.version} was open ${fileName ? "when it was saved" : "before"})` : ""));
+    } catch (err) { done.push(`${m.project}: could not load (${err.message || err})`); }
+  }
+  d.textContent = "Loaded " + done.join("; ") + ".";
+  saveView();
+}
 function restoreChat(r, fileName) {
   // what belonged to the old conversation goes: pending previews, picks, the snapshot waiting to be sent
   for (const p of chat.props) if (p.status === "pending") { propState(p, "withdrawn"); dropGhost(p); }
@@ -2240,28 +2319,34 @@ function restoreChat(r, fileName) {
     } else if (m.text) addMsg("sys", m.text);
   }
   if (r.model !== undefined && [...$("chatTier").options].some((o) => o.value === (r.model || ""))) $("chatTier").value = r.model || "";
-  addMsg("sys", `Opened ${fileName}. ` + (r.resumed
+  if (fileName) addMsg("sys", `Opened ${fileName}. ` + (r.resumed
     ? "Claude continues the same session, so it remembers this whole conversation."
     : "The original Claude session isn't on this PC, so Claude gets this transcript with your next message.") +
     (r.attachments ? ` ${r.attachments} attached file${r.attachments > 1 ? "s were" : " was"} restored.` : ""));
-  const avail = (r.models || []).filter((m) => m.url);
-  if (avail.length) {
-    const d = addMsg("sys", `Models open when it was saved: ${avail.map((m) => `${m.project} v${m.version}`).join(", ")}. `);
-    const lb = document.createElement("button"); lb.type = "button"; lb.textContent = "Load them";
-    lb.onclick = async () => {
-      lb.disabled = true;
-      try { for (const m of avail) await HANDLERS.load({ url: m.url, name: `${m.project}.step`, project: m.project, version: m.version, keepView: false }); lb.textContent = "Loaded"; }
-      catch (err) { lb.disabled = false; addMsg("sys", "Could not load: " + (err.message || err)); }
-    };
-    d.append(lb);
-  }
-  const lost = (r.models || []).filter((m) => !m.url);
-  if (lost.length) addMsg("sys", `Not available on this PC (not part of a project, or its version is gone): ${lost.map((m) => m.name).join(", ")}.`);
+  else addMsg("sys", "Reconnected to the conversation that was open before this page was closed or reloaded: Claude still remembers it." +
+    (r.busy ? " Claude is still answering; the reply continues below." : ""));
+  // the projects that were open are loaded at their LATEST version (Claude may have built more since); a saved chat
+  // with none open loads the project the conversation built last (server: from_scripts)
+  const avail = (r.models || []).filter((m) => m.latest_url && !state.files.some((f) => f.project === m.project && f.version === m.latest));
+  if (avail.length) autoLoadModels(avail, fileName);
+  const lost = (r.models || []).filter((m) => !m.latest_url && !state.files.some((f) => f.name === m.name));
+  if (lost.length) addMsg("sys", fileName
+    ? `Not available on this PC (not part of a project, or its version is gone): ${lost.map((m) => m.name).join(", ")}.`
+    : `Also open before (files from your PC, not projects, so open them again yourself if you need them): ${lost.map((m) => m.name).join(", ")}.`);
   scrollChat();
 }
 // ---- files attached for Claude (any kind): uploaded to server.py when the message is sent ----
 const chatFiles = [];
 const fmtSize = (n) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(0) + " kB" : (n / 1048576).toFixed(1) + " MB";
+// an attached .zip is unpacked by the server (Claude has no shell): tell Claude where its files are
+function zipNote(u) {
+  if (u.unzip_error) return `\n  this zip was ${u.unzip_error}`;
+  if (!u.unzipped) return "";
+  const MAX = 300, f = u.files || [];
+  return `\n  already unpacked for you into the folder ${u.unzipped} (${f.length} file${f.length === 1 ? "" : "s"}; paths relative to it):` +
+    f.slice(0, MAX).map((p) => `\n    ${p}`).join("") + (f.length > MAX ? `\n    … and ${f.length - MAX} more` : "") +
+    (u.skipped?.length ? `\n  (${u.skipped.length} entries with unsafe paths were skipped)` : "");
+}
 function addChatFiles(list) {
   for (const f of list) if (f && !chatFiles.some((g) => g.name === f.name && g.size === f.size)) chatFiles.push(f);
   renderChatFiles(); setChatOpen(true); $("chatIn").focus();
@@ -2340,6 +2425,7 @@ function finishTurn(m) {
     if (!c.text.trim()) { if (c.block) c.body.remove(); else c.body.textContent = m.stopped ? "(stopped)" : m.kind === "error" ? "(no answer)" : "Done."; }
   }
   note(chat.ready ? "Enter to send · Shift+Enter for a new line" : "Not connected");
+  saveView();
 }
 const blobB64 = (blob) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.onerror = rej; r.readAsDataURL(blob); });
 
@@ -2376,7 +2462,7 @@ async function send() {
       }
       note("Claude is working…");
       ctx += "\n\n## Attached files (saved on this PC; open them with Read)\n" + up.map((u) =>
-        `- ${u.name} (${fmtSize(u.size)}${u.type ? ", " + u.type : ""}): ${u.path}${u.text ? `\n  its text was extracted to ${u.text}` : ""}`).join("\n");
+        `- ${u.name} (${fmtSize(u.size)}${u.type ? ", " + u.type : ""}): ${u.path}${u.text ? `\n  its text was extracted to ${u.text}` : ""}${zipNote(u)}`).join("\n");
     }
     const image = blob ? await blobB64(blob) : null;
     ws.send(JSON.stringify({ type: "chat", text: ask, context: ctx, image, model: $("chatTier").value }));
@@ -2902,7 +2988,7 @@ function updateBatchBars() {
 const STATUS_TEXT = { pending: () => "", applying: () => "Applying…", approved: (p) => "Approved" + (p.v ? `, saved as version ${p.v}` : ""),
   rejected: () => "Rejected", undone: () => "Undone", withdrawn: () => "Withdrawn (another chat was opened)",
   failed: (p) => "Couldn't apply: " + p.note, invalid: (p) => "Can't do this: " + p.note, stale: (p) => p.note };
-function propState(pr, st, note) { pr.status = st; if (note !== undefined) pr.note = note; renderProp(pr); }
+function propState(pr, st, note) { pr.status = st; if (note !== undefined) pr.note = note; renderProp(pr); saveView(); }
 function renderProp(pr) {
   const d = pr.el; if (!d) return;
   d.dataset.st = pr.status;
@@ -3111,19 +3197,22 @@ const HANDLERS = {
     return { filename: r.filename, data: toB64(r.data), note: r.kind };
   },
 };
-const SERVER_VERSION = 4;   // the server.py this page needs (same constant in server.py)
+const SERVER_VERSION = 5;   // the server.py this page needs (same constant in server.py)
 async function connectBridge() {
   let token;
   try {
     const t = await (await fetch("/token", { cache: "no-store" })).json(); token = chat.token = t.token;
     if ((t.version || 0) < SERVER_VERSION && !chat.warnedOld) {
       chat.warnedOld = true;
-      addMsg("sys", "The running server.py is older than this page, so some features (attachments, saving, opening saved chats) won't work. Close the black ClaudeCAD window and start Start_ClaudeCAD.bat again.");
+      addMsg("sys", "The running server.py is older than this page, so some features (attachments, saving, opening saved chats, getting the chat back after a reload) won't work. Close the black ClaudeCAD window and start Start_ClaudeCAD.bat again.");
     }
   }
   catch { note("server.py is not running"); setTimeout(connectBridge, 3000); return; }
   const sock = new WebSocket(`ws://${location.host}/ws?token=${encodeURIComponent(token)}`);
-  sock.onopen = () => { ws = sock; chat.ready = true; note("Connected · Enter to send · Shift+Enter for a new line"); updateVer(); };
+  sock.onopen = () => {
+    ws = sock; chat.ready = true; note("Connected · Enter to send · Shift+Enter for a new line"); updateVer();
+    if (!chat.triedRestore) { chat.triedRestore = true; restoreView(); }   // a reopened tab: get the running chat back
+  };
   sock.onclose = (e) => {
     if (ws === sock) ws = null;
     chat.ready = false; updateVer();

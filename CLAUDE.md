@@ -25,7 +25,12 @@ Recent additions (details in `ClaudeCAD.md`, "Using it" items 7–16 and Tests):
   Save (floppy), New chat (bubble + star), "A" font menu; header wraps to a second row; panel resizable by its left edge.
 - Claude's replies rendered as Markdown + KaTeX math (marked / DOMPurify / KaTeX from jsDelivr); CHAT_RULES invite
   Markdown and $…$ math.
-- `SERVER_VERSION` = 4 in server.py and the page.
+- 2026-12-16: attached .zip files are unpacked by the server (`unzip_upload`); a closed/reloaded tab gets the running
+  chat back (`saveView` / `restoreView`, server `chat.view` / `chat.turn`); Open and a reload load the open projects
+  at their latest version by themselves (`autoLoadModels`, `model_urls` → `latest_url`).
+- 2026-12-17: "Unhide all" on right-click in empty view space (and part/tree menus); re-checking an assembly in the
+  tree shows its contents (`showInside`, `anyHidden`, `unhideAll`).
+- `SERVER_VERSION` = 5 in server.py and the page.
 
 Not verified by hand in a browser yet: icon looks, green selection, transparency, isolate, Open/restore drawing,
 panel resize, font menu. Automated checks that passed: run_tests.ps1 (30/30), py_compile, a save_chat→open_chat

@@ -57,6 +57,12 @@ from a **chat panel in the page** or from a Claude Code terminal.
    Excel: server.py extracts the text to `<file>.txt` beside it (`office_text`: docx/pptx by regex on the XML, xlsx by
    `xlsx_lines`, stdlib only, stored values of formulas). STEP files: Claude can `load_step` them or import them in
    CadQuery. A failed upload puts the files back as attachments. Saved chats include them under `attachments/`.
+   **Zip files** (2026-12-16): the chat's Claude has no shell (Bash/PowerShell are not allowed), so it can't unpack a
+   zip; server.py does it on upload (`unzip_upload`) into a folder beside the zip named after it (" (2)" if taken) and
+   returns `unzipped`, `files` (relative paths), `skipped`; the page's `zipNote` adds the folder and up to 300 file
+   paths to the attachment line. Entries with absolute paths, drive letters or `..` are skipped (zip-slip); archives
+   over 10000 files or 4 GB uncompressed, bad or encrypted zips are not unpacked (`unzip_error`, told to Claude).
+   Nested zips are not unpacked.
 7. **Save** (chat header, floppy-disk icon) downloads `chat_<date>_<time>.zip` (a copy stays in `WORK/_chat/saved/`):
    `chat.md` (the conversation as shown: messages, tools used, proposals and their status, picked points), `chat.json`
    (the same messages as data plus the open models `{name, project, version}`; built by `chatMarkdown()` next to the
@@ -117,6 +123,31 @@ from a **chat panel in the page** or from a Claude Code terminal.
    It does not change the camera (use Fit). Tests: `run_tests.ps1` ALL PASSED; not tried in the browser yet.
 15. The chat header wraps (`flex-wrap`) so its icons move to a second row when the panel is narrow; the viewer toolbar
    already wraps.
+17. **Chat comes back after closing/reloading the tab** (2026-12-16, `SERVER_VERSION` 5): server.py's Claude session
+   was never tied to the tab (no reset on connect), only the panel was lost. Now the page keeps a copy of its panel on
+   the server: `saveView()` (debounced 1 s, called from `addMsg`, `finishTurn`, `propState`) sends request
+   `chat_view_save` with `chatMarkdown()`'s messages/snapshots/models (the bubble of the reply still being written,
+   `chat.cur.bubble`, is left out; this also applies to Save). The server keeps it in `chat.view` and the running
+   reply in `chat.turn` (text, tools, last tool as `status`, done/error/stopped; filled in `_event`, cleared when the
+   page saves a view while not busy). On the first WebSocket connect of a page load, `restoreView()` (only if the panel
+   is empty) asks `chat_view` and redraws through `restoreChat(r, null)`: a "Reconnected…" note, pending proposals
+   shown as withdrawn ("Not decided before the page was closed"; their previews lived in the old tab), a "Load them"
+   button for open project versions not already loaded, and a list of non-project files to reopen by hand. A reply
+   still running gets a live bubble (`chat.cur`) and keeps streaming; one that finished while no tab was open is drawn
+   finished. New chat / Open clear `chat.view` (via `reset`). A server restart loses it (memory only): use Save.
+18. **Open (and a reload) load the models by themselves, at their latest version** (2026-12-16): `model_urls` adds
+   `latest` / `latest_url` (the project's newest version now) to each model; `restoreChat` calls `autoLoadModels`,
+   which loads each project not already open at that version (first one fits the view) and replaces its "Loading…"
+   note with what was loaded ("the latest; v5 was open when it was saved"). This replaced the "Load them" button. A
+   saved chat with no project open (saved from an empty panel, e.g. after the tab was closed) gets the project this
+   conversation built last (`chat.scripts[-1]`, marked `from_scripts`, "the last project this conversation built"),
+   which may be a test project. Files that were not projects are still listed for opening by hand.
+19. **Unhiding** (2026-12-17, page only, no restart needed): right-click on empty space in the 3D view now opens a
+   menu with "Unhide all" (and "Show all again" while isolated); no menu appears when nothing is hidden (`anyHidden`:
+   a file group or tree item with `visible` false). "Unhide all" (`unhideAll`) shows every file and item and ends an
+   isolate (`state.isolated = null`); it is also in the part and tree menus when something is hidden. Checking a
+   file or assembly box in the tree again shows everything inside it (`showInside`), so parts hidden one by one inside
+   it come back; unchecking still only hides that one item. Not tried in the browser yet; `run_tests.ps1` ALL PASSED.
 Settings: `STEP_BRIDGE_PORT` (default 8765, then the next 9), `STEP_BRIDGE_WORK` (default `~/Documents/step_work`),
 `STEP_BRIDGE_CLAUDE`, `STEP_BRIDGE_VIEWER` (serve another page file, for tests), `--serve --no-browser`.
 **Restart after changing server.py**: reloading the page loads the new page but keeps the old server running (an
@@ -135,7 +166,10 @@ page ─WebSocket /ws?token─ server.py ─MCP stdio─────────
   - server → page command `{id, cmd, args}`, answered `{id, ok, result|error}`. Commands (`HANDLERS`):
     `ping files load tree info screenshot clearance visibility slice edit propose export`.
   - page → server: `{type:"chat", text, context, image(base64 PNG)|null, model}`, `{type:"chat_stop"}`,
-    `{type:"chat_reset"}`, `{type:"req", rid, op:"apply"|"undo"|"save_chat"|"open_chat", args}`. `open_chat` args
+    `{type:"chat_reset"}`, `{type:"req", rid, op:"apply"|"undo"|"save_chat"|"open_chat"|"chat_view_save"|"chat_view", args}`.
+    `chat_view_save` args `{messages, images:[{name, b64}], models, model}` → `{}`; `chat_view` → `{sid, messages,
+    images:{name: b64}, models:[{…, url}], model, busy, turn:{text, tools, done, status, error, stopped}|null}` (item 17).
+    `open_chat` args
     `{name, data(base64 zip)}` → `{messages|null, markdown, images:{name: b64}, resumed, model, models:[{…, url}],
     attachments}`. `save_chat` args `{markdown, images:[{name, b64}], messages, models}` (built by the page's `chatMarkdown()` from `#chatLog`; each bot bubble keeps
     `bubble.tools`); the server (`save_chat`, `standalone_script`) adds the scripts from `chat.scripts` (appended by
@@ -271,6 +305,16 @@ Edits work on the original text: changed entities are rewritten under their own 
   Then Markdown/math, resizable panel, font menu: ALL PASSED; `mdHtml` alone checked in headless Edge with the real
   CDN libraries (`--dump-dom --virtual-time-budget`, a scratch page): list, bold, table, inline + display KaTeX,
   "$5 or $10" left as text, `$5` inside code untouched, an `<img onerror>` stripped. Resize and font menu: not tried.
+- 2026-12-16 (zip attachments unpacked by the server): a scratch script imported server.py and ran `unzip_upload` on a
+  made-up zip: two files in subfolders unpacked, `../evil.txt` and `C:/evil2.txt` skipped and not written, a second
+  unpack went to "<name> (2)", a non-zip gave `unzip_error`. Not yet tried through the page (needs a server restart).
+  Then reload recovery (item 17): a scratch script drove `ChatSession` with fake stream events: `save_view` /
+  `view_state` round trip (snapshot, model, project URL None), the running turn collects "Hello\n\nworld" and tool
+  `get_tree`, a mid-turn save keeps it, `result` marks it done, a later save clears it, `reset` clears the view.
+  `run_tests.ps1` ALL PASSED (page syntax). `restoreView` in a real browser: not tried yet.
+  Then auto-load on Open (item 18): `open_chat_test.py` extended: a version made after saving is the one offered
+  (`latest`, `latest_url`), a non-project file has none, an old zip saved with no model open falls back to the last
+  scripted project. Passed, with `run_tests.ps1` ALL PASSED. `autoLoadModels` in the browser: not tried yet.
 - Not tested by hand yet: drawing marks with the mouse, picking by real clicks, Stop/New chat, terminal mode with the
   new server (the stdio tools are unchanged).
 

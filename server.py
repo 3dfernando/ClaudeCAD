@@ -46,7 +46,7 @@ BASE_PORT = int(os.environ.get("STEP_BRIDGE_PORT", "8765"))
 TOKEN = secrets.token_urlsafe(24)
 # Bump together with SERVER_VERSION in ClaudeCAD.html whenever the page needs something new from the server:
 # the page warns when it is served by an older server.py that is still running (a reload doesn't restart it).
-SERVER_VERSION = 4
+SERVER_VERSION = 5
 
 logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="[step_bridge] %(message)s")
 log = logging.getLogger("step_bridge")
@@ -153,7 +153,50 @@ async def h_upload(req):
             f.write(chunk)
     text = office_text(out)
     log.info(f"attachment saved: {out} ({size} bytes)")
-    return web.json_response({"path": str(out), "name": out.name, "size": size, "text": str(text) if text else None})
+    res = {"path": str(out), "name": out.name, "size": size, "text": str(text) if text else None}
+    if out.suffix.lower() == ".zip":
+        res.update(unzip_upload(out))
+    return web.json_response(res)
+
+
+UNZIP_MAX_BYTES = 4 * 1024 ** 3   # total uncompressed size of an attached zip
+UNZIP_MAX_FILES = 10000
+
+
+def unzip_upload(p):
+    """An attached .zip is unpacked next to it (the chat's Claude has no shell to do it): a folder with the zip's name.
+    Entries that would land outside that folder (absolute paths, '..') are skipped; oversized archives are refused."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(p) as z:
+            infos = [i for i in z.infolist() if not i.is_dir()]
+            total = sum(i.file_size for i in infos)
+            if len(infos) > UNZIP_MAX_FILES or total > UNZIP_MAX_BYTES:
+                return {"unzip_error": f"not unpacked: {len(infos)} files, {total / 1024 ** 2:.0f} MB uncompressed "
+                                       f"(limits {UNZIP_MAX_FILES} files, {UNZIP_MAX_BYTES / 1024 ** 3:.0f} GB)"}
+            d, n = p.with_name(p.stem), 1
+            while d.exists():
+                n += 1
+                d = p.with_name(f"{p.stem} ({n})")
+            root = d.resolve()
+            files, skipped = [], []
+            for i in infos:
+                parts = [re.sub(r'[<>:"|?*\x00-\x1f]', "_", s).strip(" ") for s in i.filename.replace("\\", "/").split("/")]
+                parts = [s for s in parts if s not in ("", ".")]
+                target = (root.joinpath(*parts)).resolve() if parts else root
+                if not parts or ".." in parts or i.filename.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", i.filename) \
+                        or root not in target.parents:
+                    skipped.append(i.filename)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(i) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+                files.append(str(target.relative_to(root)))
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError) as e:  # bad, encrypted or unsupported zip
+        log.info(f"could not unpack {p.name}: {e!r}")
+        return {"unzip_error": f"could not be unpacked ({e})"}
+    log.info(f"unpacked {p.name}: {len(files)} files into {d}" + (f", skipped {len(skipped)} unsafe paths" if skipped else ""))
+    return {"unzipped": str(d), "files": files, "skipped": skipped}
 
 
 def xlsx_lines(p):
@@ -447,6 +490,22 @@ def claude_session_exists(sid):
     return bool(sid) and (cfg / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(WORK)) / f"{sid}.jsonl").is_file()
 
 
+def model_urls(models):
+    """The page's open models ({name, project, version}) with the URL to load each project version again (None if gone)
+    and the project's latest version now (latest, latest_url): Open and a reload load the latest."""
+    out = []
+    for m in models or []:
+        p, v, url, last = m.get("project"), m.get("version"), None, None
+        if p and v:
+            with contextlib.suppress(Exception):
+                url = f"/files/{safe_name(p)}/{version_entry(safe_name(p), int(v))['file']}"
+            with contextlib.suppress(Exception):
+                last = version_entry(safe_name(p))
+        out.append({**m, "url": url, "latest": last["v"] if last else None,
+                    "latest_url": f"/files/{safe_name(p)}/{last['file']}" if last else None})
+    return out
+
+
 async def open_chat(data_b64, name=""):
     """Continue a chat saved by save_chat: resume its Claude Code session when it is still on this PC, otherwise start
     a new one that gets the saved transcript with the next message. Restores the attachments and the script list."""
@@ -488,13 +547,12 @@ async def open_chat(data_b64, name=""):
             n_att += 1
     images = {Path(n).stem: base64.b64encode(z.read(n)).decode() for n in names
               if n.startswith("images/") and n.lower().endswith(".png")}
-    models = []
-    for m in (conv or {}).get("models") or []:
-        p, v, url = m.get("project"), m.get("version"), None
-        if p and v:
-            with contextlib.suppress(Exception):
-                url = f"/files/{safe_name(p)}/{version_entry(safe_name(p), int(v))['file']}"
-        models.append({**m, "url": url})
+    models = list((conv or {}).get("models") or [])
+    if not any(m.get("project") for m in models) and chat.scripts:
+        # saved with no project open (e.g. after the tab was closed): the project this conversation built last
+        p, v, _ = chat.scripts[-1]
+        models.insert(0, {"name": f"{p}.step", "project": p, "version": v, "from_scripts": True})
+    models = model_urls(models)
     log.info(f"opened saved chat {name} ({'resumed session ' + sid if resumed else 'new session, primed with the transcript'})")
     return {"messages": (conv or {}).get("messages"), "markdown": md, "images": images, "resumed": resumed,
             "model": sess.get("model") or "", "models": models, "attachments": n_att}
@@ -513,6 +571,11 @@ async def page_request(m):
             res = save_chat(a.get("markdown") or "", a.get("images") or [], a.get("messages"), a.get("models"))
         elif op == "open_chat":
             res = await open_chat(a.get("data") or "", a.get("name") or "")
+        elif op == "chat_view_save":   # the page keeps the server's copy of its panel up to date
+            chat.save_view(a.get("messages"), a.get("images"), a.get("models"), a.get("model") or "")
+            res = {}
+        elif op == "chat_view":        # a newly opened page asks for the conversation that is still running
+            res = chat.view_state()
         else:
             raise ValueError(f"unknown request {op}")
         await bridge.push({"type": "res", "rid": rid, "ok": True, "result": res})
@@ -826,6 +889,8 @@ class ChatSession:
         self.started_turn = None
         self.scripts = []          # CadQuery scripts run since this conversation started: (project, version, inputs)
         self.primer = None         # transcript of an opened saved chat whose session is gone: sent with the next message
+        self.view = None           # the panel as the page last showed it ({messages, images, models}), for a reloaded tab
+        self.turn = None           # the reply being written (or finished while no page was showing it): {text, tools, done}
 
     def claude_exe(self):
         exe = os.environ.get("STEP_BRIDGE_CLAUDE") or shutil.which("claude")
@@ -881,6 +946,7 @@ class ChatSession:
             if self.busy:
                 self.busy = False
                 why = "\n".join(self.stderr_tail[-6:]) or f"exit code {proc.returncode}"
+                self._turn_done(f"Claude Code stopped unexpectedly: {why}")
                 await bridge.push({"type": "chat", "kind": "error", "text": f"Claude Code stopped unexpectedly: {why}"})
 
     async def _event(self, ev):
@@ -892,19 +958,26 @@ class ChatSession:
         elif t == "stream_event":
             e = ev.get("event") or {}
             if e.get("type") == "content_block_start" and (e.get("content_block") or {}).get("type") == "text" and self.got_text:
+                self._turn_text("\n\n")
                 await bridge.push({"type": "chat", "kind": "text", "delta": "\n\n"})
             elif e.get("type") == "content_block_delta" and (e.get("delta") or {}).get("type") == "text_delta":
                 self.got_text = True
+                self._turn_text(e["delta"].get("text", ""))
                 await bridge.push({"type": "chat", "kind": "text", "delta": e["delta"].get("text", "")})
         elif t == "assistant":
             for b in (ev.get("message") or {}).get("content") or []:
                 if b.get("type") == "tool_use":
                     inp = {k: v for k, v in (b.get("input") or {}).items() if isinstance(v, (str, int, float)) and len(str(v)) < 80}
+                    if self.turn is not None:
+                        self.turn["tools"].append(re.sub(r"^mcp__viewer__", "", str(b.get("name") or "")))
+                        self.turn["status"] = {"name": b.get("name"), "input": inp}
                     await bridge.push({"type": "chat", "kind": "tool", "name": b.get("name"), "input": inp})
         elif t == "result":
             self.busy = False
             if not self.got_text and ev.get("result"):
+                self._turn_text(str(ev["result"]))
                 await bridge.push({"type": "chat", "kind": "text", "delta": str(ev["result"])})
+            self._turn_done(f"Claude Code reported an error: {ev.get('result') or ev.get('subtype')}" if ev.get("is_error") else None)
             if ev.get("is_error"):
                 await bridge.push({"type": "chat", "kind": "error", "text": f"Claude Code reported an error: {ev.get('result') or ev.get('subtype')}"})
             else:
@@ -915,6 +988,7 @@ class ChatSession:
             await bridge.push({"type": "chat", "kind": "error", "text": "Claude is still answering the previous message."})
             return
         self.busy, self.got_text = True, False
+        self.turn = {"text": "", "tools": [], "done": False, "status": None, "error": None}
         try:
             if self.proc is None or self.proc.returncode is not None or (model or None) != (self.model or None):
                 await self._kill()
@@ -934,7 +1008,29 @@ class ChatSession:
             await self.proc.stdin.drain()
         except Exception as e:  # noqa: BLE001 (shown in the chat)
             self.busy = False
+            self._turn_done(str(e))
             await bridge.push({"type": "chat", "kind": "error", "text": str(e)})
+
+    def _turn_text(self, s):
+        if self.turn is not None:
+            self.turn["text"] += s
+
+    def _turn_done(self, error=None, stopped=False):
+        if self.turn is not None:
+            self.turn.update(done=True, error=error, stopped=stopped, status=None)
+
+    def view_state(self):
+        """What a newly opened (reloaded) page needs to show this conversation again."""
+        v = self.view or {}
+        return {"sid": self.sid, "messages": v.get("messages") or [], "images": v.get("images") or {},
+                "models": model_urls(v.get("models")), "model": self.model or v.get("model") or "",
+                "busy": self.busy, "turn": self.turn}
+
+    def save_view(self, messages, images, models, model=""):
+        self.view = {"messages": messages or [], "models": models or [], "model": model or "",
+                     "images": {safe_name(i.get("name") or "image"): i.get("b64") or "" for i in (images or [])[:200]}}
+        if not self.busy:
+            self.turn = None   # the page has the finished reply in its messages now
 
     async def _kill(self):
         p, self.proc = self.proc, None
@@ -949,6 +1045,7 @@ class ChatSession:
         self.busy = False
         await self._kill()
         if was:
+            self._turn_done(stopped=True)
             await bridge.push({"type": "chat", "kind": "done", "stopped": True})
 
     async def reset(self):
@@ -956,6 +1053,7 @@ class ChatSession:
         self.sid, self.used = str(uuid.uuid4()), False
         self.scripts = []
         self.primer = None
+        self.view = self.turn = None
 
 
 chat = ChatSession()
